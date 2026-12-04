@@ -32,12 +32,12 @@ plot(fit_ward, labels = FALSE, hang = -1, main = "Dendrogram of Ward Method")
 fit_centroid <- hclust(d, method = "centroid")
 plot(fit_centroid, labels = FALSE, hang = -1, main = "Dendrogram of Centroid Method")
 
-#Ward method seems the best to apply and fro the first initial view k=4 seems the best
+#Ward method seems the best to apply and from the first initial view k=4 seems the best
 plot(fit_ward, labels = FALSE, hang = -1, main = "Dendrogram of Ward Method (k = 4)")
 groups <- cutree(fit_ward, k = 4)
 rect.hclust(fit_ward, k = 4, border = "orange")
 
-#Now we test what is the best number of clusters 
+#Now we test what the best number of clusters is 
 
 #TWSS Elbow Graph
 set.seed(123)
@@ -62,7 +62,8 @@ plot(2:10, aux, xlab = "Number of Clusters", ylab = "Pseudo-F",
 which.max(aux)
 
 #Also plot the Silhouette curve
-fviz_nbclust(nba_clust_scaled, FUNcluster = kmeans, k.max = 10)
+set.seed(123)
+fviz_nbclust(nba_clust_scaled, FUNcluster = kmeans, k.max = 10, nstart = 25)
 
 #Based on the above we conclude that k=4 is the best option
 
