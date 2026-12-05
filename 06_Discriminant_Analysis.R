@@ -1,6 +1,3 @@
-
-# Part 6: Discriminant Analysis
-
 # Question: can a player's statistics predict his position?
 # Requires: df_clean_clustered.rds (created in 04_Clustering_v2.R)
 
@@ -17,7 +14,7 @@ df_clean <- readRDS("df_clean_clustered.rds")
 # Per-game averages of players with few games/minutes are very noisy
 # (a player with 2 games of 3 minutes has no reliable profile).
 dd <- as.data.frame(df_clean[df_clean$G >= 10 & df_clean$MP >= 10, ])
-nrow(dd)   # ~366 players
+nrow(dd)  
 
 
 dd$PTS36 <- dd$PTS   / dd$MP * 36
@@ -27,7 +24,7 @@ dd$ORB36 <- dd$ORB   / dd$MP * 36
 dd$STL36 <- dd$STL   / dd$MP * 36
 dd$BLK36 <- dd$BLK   / dd$MP * 36
 dd$TOV36 <- dd$TOV   / dd$MP * 36
-dd$P3A36 <- dd$`3PA` / dd$MP * 36   # name without a leading digit to avoid problems
+dd$P3A36 <- dd$`3PA` / dd$MP * 36  
 dd$FTA36 <- dd$FTA   / dd$MP * 36
 
 da_vars <- c("PTS36", "AST36", "TRB36", "ORB36", "STL36",
@@ -55,17 +52,12 @@ for (v in da_vars) {
 par(mfrow = c(3, 3))
 for (v in da_vars) { qqnorm(nba_da[, v], main = v); qqline(nba_da[, v]) }
 par(mfrow = c(1, 1))
-# Expected: normality is rejected for many variables (right skew).
-# With large n, LDA is fairly robust to moderate departures: report it as a limitation.
 
 ## 2.2 Homogeneity of covariance matrices
 boxM(nba_da[, da_vars], nba_da$Pos3)
-# If p < 0.05 -> unequal covariances -> justifies comparing with QDA (section 5).
 
 ## 2.3 Correlations (multicollinearity)
 round(cor(nba_da[, da_vars]), 2)
-# TRB36 and ORB36, or PTS36 and FTA36, may be highly correlated:
-# this does not affect classification, but it does affect coefficient interpretation.
 
 
 # 3. MULTIGROUP LDA (3 positions) ---------------------------------------------
@@ -121,7 +113,6 @@ nc <- sum(diag(tab_lda_cv))
 Q  <- (n - nc * k)^2 / (n * (k - 1))
 Q
 qchisq(0.95, df = k - 1)
-# If Q > critical value -> discrimination is significantly better than chance.
 
 ## 4.5 Misclassified players (useful for the discussion)
 mal <- nba_da$Pos3 != pos_lda_cv$class
@@ -153,8 +144,6 @@ pos_step <- stepclass(nba_da[, da_vars], nba_da$Pos3,
 pos_step
 pos_step$process
 pos_step$model
-# A model with fewer variables and similar CCR is preferable (simpler).
-
 
 # 7. PARTITION PLOTS LDA vs QDA ----------------------------------------------
 
@@ -170,14 +159,9 @@ lda5_cv <- lda(Pos_Main ~ ., data = nba_da5, CV = TRUE)
 tab5 <- table(Observed = nba_da5$Pos_Main, Predicted = lda5_cv$class)
 tab5
 sum(diag(tab5)) / sum(tab5)
-# Errors concentrate between neighbouring positions (PG-SG, SF-PF, PF-C):
-# adjacent positions have similar statistical profiles.
 
 
 # 9. (OPTIONAL) VALIDATING THE K-MEANS CLUSTERS --------------------------------
-# Caution: the clusters were built from these same (per-game) variables,
-# so a high CCR is expected and is NOT independent evidence. It only shows
-# which variables separate the clusters most.
 
 clu_vars <- c("MP", "PTS", "AST", "TRB", "STL", "BLK", "TOV", "3PA", "FTA")
 nba_clu <- as.data.frame(df_clean[, c("Cluster_KMeans", clu_vars)])
