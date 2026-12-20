@@ -163,3 +163,5 @@ boxplot.stats(df_clean$TRB)$out
 # AST: 29 potential outliers
 # TRB: 23 potential outliers
 
+# Save the cleaned dataset for further analyses
+saveRDS(df_clean, "df_clean.rds")
