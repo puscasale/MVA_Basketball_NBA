@@ -1,172 +1,284 @@
+###############################################################
+# MVA Project - NBA 2023/2024
+# Part 8: Discriminant Analysis
 # Question: can a player's statistics predict his position?
-# Requires: df_clean_clustered.rds (created in 04_Clustering_v2.R)
+# Requires df_clean (Part 1: 533 players, duplicates removed).
+#
+# 4 variables per 36 minutes (AST36, P3A36, ORB36, BLK36), 3 groups, LDA.
+#
+# Outputs used in the report (section 8 and Appendix E):
+#   Main text  - Figure 1  within-group Q-Q plots and boxplots, original vs transformed
+#                Figure 2  players in the discriminant space (LD1 vs LD2)
+#                Table 1   cross-classification table (leave-one-out CV)
+#   Appendix E - Table E1  Shapiro-Wilk p-values, original vs transformed
+#                Figure E1 Box-Cox profile log-likelihood
+#                Table E2  SD ratio to Guards and log-determinants
+#                Figure E2 misclassified players in the discriminant space
+###############################################################
 
-# libraries
-library(MASS)      
-library(biotools)  
-library(klaR)     
-
-df_clean <- readRDS("df_clean_clustered.rds")
-
-
-# 1. DATA PREPARATION ------------------------------------------------
-
-# Per-game averages of players with few games/minutes are very noisy
-# (a player with 2 games of 3 minutes has no reliable profile).
-dd <- as.data.frame(df_clean[df_clean$G >= 10 & df_clean$MP >= 10, ])
-nrow(dd)  
-
-
-dd$PTS36 <- dd$PTS   / dd$MP * 36
-dd$AST36 <- dd$AST   / dd$MP * 36
-dd$TRB36 <- dd$TRB   / dd$MP * 36
-dd$ORB36 <- dd$ORB   / dd$MP * 36
-dd$STL36 <- dd$STL   / dd$MP * 36
-dd$BLK36 <- dd$BLK   / dd$MP * 36
-dd$TOV36 <- dd$TOV   / dd$MP * 36
-dd$P3A36 <- dd$`3PA` / dd$MP * 36  
-dd$FTA36 <- dd$FTA   / dd$MP * 36
-
-da_vars <- c("PTS36", "AST36", "TRB36", "ORB36", "STL36",
-             "BLK36", "TOV36", "P3A36", "FTA36")
-
-# Group variable: 3 positions (Guard / Forward / Center)
-dd$Pos3 <- factor(ifelse(dd$Pos_Main %in% c("PG", "SG"), "Guard",
-                  ifelse(dd$Pos_Main %in% c("SF", "PF"), "Forward", "Center")),
-                  levels = c("Guard", "Forward", "Center"))
-table(dd$Pos3)
-
-nba_da <- dd[, c("Pos3", da_vars)]
-rownames(nba_da) <- dd$Player
+library(MASS)       # lda, boxcox
+library(biotools)   # boxM
+library(klaR)       # stepclass
 
 
-# 2. ASSUMPTIONS ---------------------------------------------------------------
+# ------------------------------------------------------------
+# 0. Primary position (same criterion as in the MCA)
+# ------------------------------------------------------------
+# FALSE = first listed position (SG-PG -> SG), used for the results in the
+# report. If the MCA uses assign_by_games <- TRUE, set it to TRUE here too
+# and update the numbers of the report.
+assign_by_games <- FALSE
 
-## 2.1 Normality (within each group, which is what the model assumes)
-for (v in da_vars) {
-  for (g in levels(nba_da$Pos3)) {
-    p <- shapiro.test(nba_da[nba_da$Pos3 == g, v])$p.value
-    cat(v, "-", g, ": p =", signif(p, 3), "\n")
+if (!exists("df")) {
+  library(readr)
+  df <- read_csv("NBA_2024_per_game(26-01-2024).csv")
+}
+if (!exists("df_clean")) {
+  df_clean <- df[df$Tm == "TOT" |
+                   !(duplicated(df$Player) | duplicated(df$Player, fromLast = TRUE)), ]
+}
+
+pos <- as.character(df_clean$Pos)
+if (assign_by_games) {
+  for (i in which(grepl("-", pos))) {
+    rows <- df[df$Player == df_clean$Player[i] & df$Tm != "TOT", ]
+    if (nrow(rows) > 0) pos[i] <- as.character(rows$Pos[which.max(rows$G)])
   }
 }
-par(mfrow = c(3, 3))
-for (v in da_vars) { qqnorm(nba_da[, v], main = v); qqline(nba_da[, v]) }
-par(mfrow = c(1, 1))
-
-## 2.2 Homogeneity of covariance matrices
-boxM(nba_da[, da_vars], nba_da$Pos3)
-
-## 2.3 Correlations (multicollinearity)
-round(cor(nba_da[, da_vars]), 2)
+df_clean$Pos_Main <- factor(sub("-.*", "", pos),
+                            levels = c("PG", "SG", "SF", "PF", "C"))
 
 
-# 3. MULTIGROUP LDA (3 positions) ---------------------------------------------
+# ------------------------------------------------------------
+# 1. DATA
+# ------------------------------------------------------------
+# Players with reliable per-game averages: at least 10 games and 10 minutes
+dd <- as.data.frame(df_clean[df_clean$G >= 10 & df_clean$MP >= 10, ])
+nrow(dd)                                         # 366
 
-pos_lda <- lda(Pos3 ~ ., data = nba_da)
-pos_lda
+# Per-36-minute statistics (removes the effect of playing time)
+dd$AST36 <- dd$AST   / dd$MP * 36
+dd$P3A36 <- dd$`3PA` / dd$MP * 36
+dd$ORB36 <- dd$ORB   / dd$MP * 36
+dd$BLK36 <- dd$BLK   / dd$MP * 36
+vars4 <- c("AST36", "P3A36", "ORB36", "BLK36")
 
-pos_lda$prior     # prior probabilities (sample proportions)
-pos_lda$scaling   # coefficients of discriminant functions LD1, LD2
+# 3 groups
+dd$Pos3 <- factor(ifelse(dd$Pos_Main %in% c("PG", "SG"), "Guard",
+                  ifelse(dd$Pos_Main %in% c("SF", "PF"), "Forward", "Centre")),
+                  levels = c("Guard", "Forward", "Centre"))
+table(dd$Pos3)                                   # 147 / 150 / 69
 
-# Share of separation explained by each function (eigenvalues of W^-1 B)
-prop_trace <- pos_lda$svd^2 / sum(pos_lda$svd^2)
-prop_trace
+nba4_orig <- dd[, c("Pos3", vars4)]              # original scale
+rownames(nba4_orig) <- dd$Player
+grp <- levels(nba4_orig$Pos3)
 
-# Interpreting the functions: correlation of each variable with LD1 and LD2
-pos_pred <- predict(pos_lda)
-round(cor(nba_da[, da_vars], pos_pred$x), 2)
-
-# Players in the discriminant space
-plot(pos_pred$x[, 1], pos_pred$x[, 2],
-     col = c("blue", "darkgreen", "orange")[nba_da$Pos3], pch = 19,
-     xlab = "LD1", ylab = "LD2", main = "Players in the discriminant space")
-legend("topright", legend = levels(nba_da$Pos3),
-       col = c("blue", "darkgreen", "orange"), pch = 19)
-plot(pos_lda)
-
-
-# 4. CLASSIFICATION AND EVALUATION ---------------------------------------------------
-
-## 4.1 On the same sample (resubstitution) - optimistic
-tab_lda <- table(Observed = nba_da$Pos3, Predicted = pos_pred$class)
-tab_lda
-ccr_lda <- sum(diag(tab_lda)) / sum(tab_lda)
-ccr_lda
-diag(prop.table(tab_lda, 1))   # CCR per group
-
-## 4.2 Leave-one-out cross-validation (more honest)
-pos_lda_cv <- lda(Pos3 ~ ., data = nba_da, CV = TRUE)
-tab_lda_cv <- table(Observed = nba_da$Pos3, Predicted = pos_lda_cv$class)
-tab_lda_cv
-ccr_lda_cv <- sum(diag(tab_lda_cv)) / sum(tab_lda_cv)
-ccr_lda_cv
-
-## 4.3 Comparison with chance (proportional chance criterion, sum p_k^2)
-pa <- sum(pos_lda$prior^2)
-pa
-# The model is useful if CCR is clearly above pa.
-
-## 4.4 Press's Q (importance of the discriminant function, slide 35)
-n  <- nrow(nba_da)
-k  <- nlevels(nba_da$Pos3)
-nc <- sum(diag(tab_lda_cv))
-Q  <- (n - nc * k)^2 / (n * (k - 1))
-Q
-qchisq(0.95, df = k - 1)
-
-## 4.5 Misclassified players (useful for the discussion)
-mal <- nba_da$Pos3 != pos_lda_cv$class
-head(data.frame(Player = rownames(nba_da)[mal],
-                Observed = nba_da$Pos3[mal],
-                Predicted = pos_lda_cv$class[mal],
-                round(pos_lda_cv$posterior[mal, ], 2)), 15)
+# Group means quoted in the text (Centres 3.50 ORB36, 1.63 BLK36;
+# Guards 4.95 AST36, 6.17 P3A36)
+round(aggregate(. ~ Pos3, data = nba4_orig, FUN = mean)[, -1], 2)
 
 
-# 5. QDA (if Box's M rejects equal covariances) --------------------
+# ------------------------------------------------------------
+# 2. ASSUMPTIONS
+# ------------------------------------------------------------
 
-pos_qda <- qda(Pos3 ~ ., data = nba_da)
-pos_qda_cv <- qda(Pos3 ~ ., data = nba_da, CV = TRUE)
-tab_qda_cv <- table(Observed = nba_da$Pos3, Predicted = pos_qda_cv$class)
-tab_qda_cv
-ccr_qda_cv <- sum(diag(tab_qda_cv)) / sum(tab_qda_cv)
+## 2.1 Normality of the original variables (Shapiro-Wilk per group)
+shap_test <- function(dat) sapply(grp, function(g) sapply(vars4, function(v)
+  shapiro.test(dat[dat$Pos3 == g, v])$p.value))
+shap_orig <- shap_test(nba4_orig)
+sum(shap_orig < 0.05)                            # 10 of 12 rejected
 
-# Final comparison (cross-validated)
-data.frame(Model = c("LDA", "QDA"),
-           CCR_CV = round(c(ccr_lda_cv, ccr_qda_cv), 3),
-           Chance = round(pa, 3))
+## 2.2 Box-Cox: which transformation? (CI contains 0 -> log)
+bc_one <- function(v) {
+  d <- data.frame(y = nba4_orig[[v]] + 1, Pos3 = nba4_orig$Pos3)
+  b <- boxcox(y ~ Pos3, data = d, lambda = seq(-2, 2, 0.01), plotit = FALSE)
+  ci <- range(b$x[b$y > max(b$y) - qchisq(0.95, 1) / 2])
+  round(c(lambda = b$x[which.max(b$y)], CI_low = ci[1], CI_high = ci[2]), 2)
+}
+t(sapply(vars4, bc_one))                         # lambda between -0.8 and -0.2
+# P3A36 (lambda ~ 0.8) is not transformed: already normal for Guards and
+# Forwards, and the many Centres with zero attempts cannot be normalised.
+
+## 2.3 log(x + 1) transformation and Shapiro-Wilk again
+log_vars <- c("AST36", "ORB36", "BLK36")
+nba4 <- nba4_orig
+nba4[, log_vars] <- log1p(nba4[, log_vars])
+shap4 <- shap_test(nba4)
+sum(shap4 < 0.05)                                # 6 of 12 rejected
+
+## 2.4 Homogeneity of covariance matrices
+bm <- boxM(nba4[, vars4], nba4$Pos3)
+bm                                               # chi2 = 59.71, df = 20, p < 0.001
+sd_tab <- sapply(grp, function(g) apply(nba4[nba4$Pos3 == g, vars4], 2, sd))
 
 
-# 6. VARIABLE SELECTION (stepwise) ---------------------------------------
+# ------------------------------------------------------------
+# FIGURE 1: within-group Q-Q plots (rows 1-2) and boxplots (rows 3-4),
+#           original vs transformed variables
+# ------------------------------------------------------------
+labs <- c(AST36 = "log(AST36+1)", P3A36 = "P3A36 (not transformed)",
+          ORB36 = "log(ORB36+1)", BLK36 = "log(BLK36+1)")
+std_in_group <- function(dat, v)
+  ave(dat[[v]], dat$Pos3, FUN = function(x) (x - mean(x)) / sd(x))
 
+op <- par(mfrow = c(4, 4), mar = c(2.5, 3, 1.5, 0.5), mgp = c(1.6, 0.5, 0),
+          las = 1, oma = c(0, 2, 0, 0))
+for (v in vars4) {                               # row 1: Q-Q original
+  z <- std_in_group(nba4_orig, v)
+  qqnorm(z, main = v, pch = 16, cex = 0.4, col = "grey40",
+         xlab = "", ylab = "Sample", cex.main = 0.9)
+  qqline(z, lwd = 1.5)
+}
+for (v in vars4) {                               # row 2: Q-Q transformed
+  z <- std_in_group(nba4, v)
+  qqnorm(z, main = labs[v], pch = 16, cex = 0.4, col = "grey40",
+         xlab = "", ylab = "Sample", cex.main = 0.9)
+  qqline(z, lwd = 1.5)
+}
+for (v in vars4)                                 # row 3: boxplots original
+  boxplot(nba4_orig[[v]] ~ nba4_orig$Pos3, col = "grey85", xlab = "",
+          ylab = v, names = c("G", "F", "C"))
+for (v in vars4)                                 # row 4: boxplots transformed
+  boxplot(nba4[[v]] ~ nba4$Pos3, col = "grey85", xlab = "",
+          ylab = labs[v], names = c("G", "F", "C"))
+mtext(c("Box. transf.", "Box. original", "Q-Q transf.", "Q-Q original"),
+      side = 2, outer = TRUE, at = c(0.125, 0.375, 0.625, 0.875),
+      font = 2, las = 0, cex = 0.8)
+par(op)
+
+
+# ------------------------------------------------------------
+# 3. LDA (4 variables -> 2 discriminant functions)
+# ------------------------------------------------------------
+lda4 <- lda(Pos3 ~ ., data = nba4)
+round(lda4$prior, 3)
+
+# Share of separation (eigenvalues of W^-1 B): 89.6 % / 10.4 %
+prop <- lda4$svd^2 / sum(lda4$svd^2)
+round(prop, 3)
+
+# Interpretation: correlation of each variable with LD1 and LD2
+pred <- predict(lda4)
+round(cor(nba4[, vars4], pred$x), 2)
+
+# Group centroids
+cent <- aggregate(pred$x, by = list(Pos3 = nba4$Pos3), FUN = mean)
+cent
+
+
+# ------------------------------------------------------------
+# FIGURE 2: players in the discriminant space (crosses = centroids)
+# ------------------------------------------------------------
+cols <- c(Guard = "#1f77b4", Forward = "#2ca02c", Centre = "#ff7f0e")
+pch3 <- c(Guard = 16, Forward = 17, Centre = 15)
+
+op <- par(mar = c(3, 3, 0.5, 0.5), mgp = c(1.7, 0.5, 0), las = 1)
+plot(pred$x[, 1], pred$x[, 2], pch = pch3[nba4$Pos3],
+     col = adjustcolor(cols[nba4$Pos3], 0.6), cex = 0.7,
+     xlab = sprintf("LD1 (%.1f%%)", 100 * prop[1]),
+     ylab = sprintf("LD2 (%.1f%%)", 100 * prop[2]))
+abline(h = 0, v = 0, col = "grey85", lty = 2)
+points(cent$LD1, cent$LD2, pch = 4, cex = 2.2, lwd = 3,
+       col = cols[as.character(cent$Pos3)])
+text(cent$LD1, cent$LD2, grp, pos = 3, font = 2, cex = 0.8)
+legend("topright", grp, pch = pch3, col = cols, bty = "n", cex = 0.8)
+par(op)
+
+
+# ------------------------------------------------------------
+# 4. CLASSIFICATION
+# ------------------------------------------------------------
+# Leave-one-out cross-validation
+lda4_cv <- lda(Pos3 ~ ., data = nba4, CV = TRUE)
+tab_cv  <- table(Observed = nba4$Pos3, Predicted = lda4_cv$class)
+
+# TABLE 1: cross-classification with sensitivity, precision and CCR
+sens <- diag(prop.table(tab_cv, 1))
+prec <- diag(prop.table(tab_cv, 2))
+ccr_cv <- sum(diag(tab_cv)) / sum(tab_cv)
+tab1 <- cbind(addmargins(tab_cv), Sensitivity = c(round(100 * sens, 1), NA))
+tab1 <- rbind(tab1, Precision = c(round(100 * prec, 1), NA, round(100 * ccr_cv, 1)))
+tab1                                             # last cell = CCR (72.4 %)
+
+# Without CV (to check overfitting): 73.8 %
+round(100 * mean(pred$class == nba4$Pos3), 1)
+
+# Proportional chance criterion: 36.5 %
+round(100 * sum(lda4$prior^2), 1)
+
+# Q statistic (importance of the discriminant function)
+n <- nrow(nba4); k <- nlevels(nba4$Pos3); nc <- sum(diag(tab_cv))
+Q <- (n - nc * k)^2 / (n * (k - 1))
+round(c(Q = Q, critical = qchisq(0.95, k - 1)), 2)   # 251.42 > 5.99
+
+# Most confident misclassifications (hybrid players quoted in the text)
+mal  <- nba4$Pos3 != lda4_cv$class
+conf <- apply(lda4_cv$posterior, 1, max)
+mis  <- data.frame(Observed = nba4$Pos3, Predicted = lda4_cv$class,
+                   round(lda4_cv$posterior, 2))[mal, ]
+head(mis[order(-conf[mal]), ], 10)
+
+
+# ------------------------------------------------------------
+# 5. FORWARD STEPWISE SELECTION
+# ------------------------------------------------------------
+# ORB36 alone reaches 67.5 %; no other variable improves the rate by 5 %
 set.seed(123)
-pos_step <- stepclass(nba_da[, da_vars], nba_da$Pos3,
-                      method = "lda", direction = "backward", criterion = "CR")
+pos_step <- stepclass(nba4[, vars4], nba4$Pos3, method = "lda",
+                      direction = "forward", criterion = "CR")
 pos_step
-pos_step$process
-pos_step$model
-
-# 7. PARTITION PLOTS LDA vs QDA ----------------------------------------------
-
-partimat(Pos3 ~ AST36 + TRB36 + BLK36 + P3A36, data = nba_da, method = "lda")
-partimat(Pos3 ~ AST36 + TRB36 + BLK36 + P3A36, data = nba_da, method = "qda")
 
 
-# 8. (OPTIONAL) 5 POSITIONS ----------------------------------------------------
+###############################################################
+# APPENDIX E
+###############################################################
 
-nba_da5 <- dd[, c("Pos_Main", da_vars)]
-nba_da5$Pos_Main <- droplevels(factor(nba_da5$Pos_Main))
-lda5_cv <- lda(Pos_Main ~ ., data = nba_da5, CV = TRUE)
-tab5 <- table(Observed = nba_da5$Pos_Main, Predicted = lda5_cv$class)
-tab5
-sum(diag(tab5)) / sum(tab5)
+# ------------------------------------------------------------
+# TABLE E1: Shapiro-Wilk p-values by position, original vs transformed
+# ------------------------------------------------------------
+fmt_p <- function(p) ifelse(p < 0.001, "<0.001*",
+                     ifelse(p < 0.05, paste0(sprintf("%.3f", p), "*"), sprintf("%.3f", p)))
+tabE1 <- data.frame(Variable = vars4,
+                    matrix(fmt_p(shap_orig), ncol = 3),
+                    matrix(fmt_p(shap4),     ncol = 3))
+names(tabE1) <- c("Variable", paste(grp, "(orig.)"), paste(grp, "(transf.)"))
+tabE1                                            # * = normality rejected
 
 
-# 9. (OPTIONAL) VALIDATING THE K-MEANS CLUSTERS --------------------------------
+# ------------------------------------------------------------
+# FIGURE E1: Box-Cox profile log-likelihood (red line = lambda 0 = log)
+# ------------------------------------------------------------
+op <- par(mfrow = c(1, 4), mar = c(3, 3, 3, 0.5), mgp = c(1.6, 0.5, 0))
+for (v in vars4) {
+  d <- data.frame(y = nba4_orig[[v]] + 1, Pos3 = nba4_orig$Pos3)
+  b <- boxcox(y ~ Pos3, data = d, lambda = seq(-2, 2, 0.01))
+  title(sprintf("%s (lambda = %.2f)", v, b$x[which.max(b$y)]),
+        cex.main = 0.9, line = 1.2)
+  abline(v = 0, col = "red", lty = 2)
+}
+par(op)
 
-clu_vars <- c("MP", "PTS", "AST", "TRB", "STL", "BLK", "TOV", "3PA", "FTA")
-nba_clu <- as.data.frame(df_clean[, c("Cluster_KMeans", clu_vars)])
-names(nba_clu) <- make.names(names(nba_clu))   # 3PA -> X3PA
-clu_lda_cv <- lda(Cluster_KMeans ~ ., data = nba_clu, CV = TRUE)
-tab_clu <- table(nba_clu$Cluster_KMeans, clu_lda_cv$class)
-tab_clu
-sum(diag(tab_clu)) / sum(tab_clu)
+
+# ------------------------------------------------------------
+# TABLE E2: SD ratio to Guards and log-determinants (transformed variables)
+# ------------------------------------------------------------
+tabE2 <- rbind(round(sd_tab / sd_tab[, "Guard"], 2),
+               logDet = round(bm$logDet[grp], 2))
+tabE2                                            # BLK36 Centres = 1.58
+
+
+# ------------------------------------------------------------
+# FIGURE E2: misclassified players in the discriminant space
+#            (coloured by observed position, 8 most confident errors named)
+# ------------------------------------------------------------
+op <- par(mar = c(3, 3, 0.5, 0.5), mgp = c(1.7, 0.5, 0), las = 1)
+plot(pred$x[, 1], pred$x[, 2], col = "grey85", pch = 16, cex = 0.6,
+     xlab = sprintf("LD1 (%.1f%%)", 100 * prop[1]),
+     ylab = sprintf("LD2 (%.1f%%)", 100 * prop[2]))
+points(pred$x[mal, 1], pred$x[mal, 2], col = cols[nba4$Pos3[mal]],
+       pch = pch3[nba4$Pos3[mal]], cex = 0.8)
+top <- which(mal)[order(-conf[mal])][1:8]
+text(pred$x[top, 1], pred$x[top, 2], rownames(nba4)[top], pos = 3, cex = 0.65)
+legend("topright", c(grp, "Correct"), col = c(cols, "grey85"),
+       pch = c(pch3, 16), bty = "n", cex = 0.8)
+par(op)
